@@ -11,6 +11,45 @@ const KINDS: [&str; 5] = [
     "Upper antisymmetric",
 ];
 
+/// Four-way unrolled binary64 dot product over equal-length prefixes of `a` and `b`.
+/// Small vectors (`n < 8`) keep sequential summation order.
+#[inline]
+fn dot_f64_4way(a: &[f64], b: &[f64]) -> f64 {
+    let n = a.len().min(b.len());
+    let (a, b) = (&a[..n], &b[..n]);
+    if n < 8 {
+        let mut sum = 0.0_f64;
+        for (&ax, &bx) in a.iter().zip(b) {
+            sum += ax * bx;
+        }
+        return sum;
+    }
+    let (mut s0, mut s1, mut s2, mut s3) = (0.0_f64, 0.0_f64, 0.0_f64, 0.0_f64);
+    let mut ac = a.chunks_exact(4);
+    let mut bc = b.chunks_exact(4);
+    for (ax, bx) in ac.by_ref().zip(bc.by_ref()) {
+        s0 += ax[0] * bx[0];
+        s1 += ax[1] * bx[1];
+        s2 += ax[2] * bx[2];
+        s3 += ax[3] * bx[3];
+    }
+    let mut sum = (s0 + s1) + (s2 + s3);
+    for (&ax, &bx) in ac.remainder().iter().zip(bc.remainder()) {
+        sum += ax * bx;
+    }
+    sum
+}
+
+/// Asymmetric binary64 dot product matching `Vecg::dotp` alignment rules.
+#[inline]
+fn dotp_f64_4way(a: &[f64], b: &[f64]) -> f64 {
+    if a.len() <= b.len() {
+        dot_f64_4way(a, &b[..a.len()])
+    } else {
+        dot_f64_4way(&a[a.len() - b.len()..], b)
+    }
+}
+
 /// Translates single subscript to .data to a pair of  
 /// (row,column) coordinates within a lower/upper triangular matrix.
 /// Enables memory efficient representation of triangular matrices as one flat vector.
@@ -268,26 +307,35 @@ impl TriangMat {
     fn dotmult(&self, selfvec: &[f64], otvec: &[f64], otherkind: usize) -> f64 {
         if self.kind > 2 {
             if otherkind > 2 {
-                otvec.dotp(selfvec)
+                dotp_f64_4way(otvec, selfvec)
             } else if selfvec.len() > otvec.len() {
-                selfvec.dotp(otvec)
+                dotp_f64_4way(selfvec, otvec)
             } else {
-                otvec.dotp(selfvec)
+                dotp_f64_4way(otvec, selfvec)
             }
         } else if otherkind > 2 {
             if selfvec.len() > otvec.len() {
-                otvec.dotp(selfvec)
+                dotp_f64_4way(otvec, selfvec)
             } else {
-                selfvec.dotp(otvec)
+                dotp_f64_4way(selfvec, otvec)
             }
         } else {
-            selfvec.dotp(otvec)
+            dotp_f64_4way(selfvec, otvec)
         }
     }
     /// General multiplication of two triangular matrices (of any kind).
     /// The triangular matrices are not expanded and
     /// incomplete rows/columns are not even padded (very effient).
     pub fn mult(&self, other: &Self) -> Vec<Vec<f64>> {
+        let other_vecs: Vec<Vec<f64>> = (0..other.dim())
+            .map(|colnum| {
+                if other.kind > 2 {
+                    other.realrow(colnum)
+                } else {
+                    other.realcolumn(colnum)
+                }
+            })
+            .collect();
         (0..self.dim())
             .map(|rownum| {
                 let selfvec = if self.kind > 2 {
@@ -295,15 +343,9 @@ impl TriangMat {
                 } else {
                     self.realrow(rownum)
                 };
-                (0..other.dim())
-                    .map(|colnum| {
-                        let otvec = if other.kind > 2 {
-                            other.realrow(colnum)
-                        } else {
-                            other.realcolumn(colnum)
-                        };
-                        self.dotmult(&selfvec, &otvec, other.kind)
-                    })
+                other_vecs
+                    .iter()
+                    .map(|otvec| self.dotmult(&selfvec, otvec, other.kind))
                     .collect::<Vec<f64>>()
             })
             .collect::<Vec<Vec<f64>>>()
@@ -334,10 +376,7 @@ impl TriangMat {
             for j in 0..(i + 1) {
                 // i+1 to include the diagonal
                 let jsub = j * (j + 1) / 2; // matrix column index to the compact vector index
-                let mut sum = 0.0;
-                for k in 0..j {
-                    sum += res[isub + k] * res[jsub + k];
-                }
+                let sum = dot_f64_4way(&res[isub..isub + j], &res[jsub..jsub + j]);
                 let dif = self.data[isub + j] - sum;
                 res[isub + j] = if i == j {
                     // diagonal elements
@@ -398,8 +437,7 @@ impl TriangMat {
         else { return arith_error("forward-substitute given underconstrained system"); };
         for (row, &b_component) in b.iter().enumerate().take(n).skip(1) {
             let rowoffset = sumn(row);
-            let sumtodiag = res.iter().enumerate().map(|(column, res_component)|
-                self.data[rowoffset + column] * res_component).sum::<f64>();            
+            let sumtodiag = dot_f64_4way(&self.data[rowoffset..rowoffset + row], &res);
             if self.data[rowoffset + row].is_normal() { 
                 res.push((f64::from(b_component) - sumtodiag) / self.data[rowoffset + row]); }
                 else { return arith_error("forward-substitute given underconstrained system"); };            
@@ -421,5 +459,242 @@ impl TriangMat {
                 .for_each(|qvec| *qvec = uvec.house_reflect::<f64>(qvec))
         }
         qm
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn ref_dot(a: &[f64], b: &[f64]) -> f64 {
+        let mut s = 0.0_f64;
+        for (&x, &y) in a.iter().zip(b) {
+            s += x * y;
+        }
+        s
+    }
+
+    fn ref_cholesky(t: &TriangMat) -> TriangMat {
+        let sl = t.data.len();
+        let (n, c) = rowcol(sl);
+        assert_eq!(c, 0);
+        let mut res = vec![0.0; sl];
+        for i in 0..n {
+            let isub = i * (i + 1) / 2;
+            for j in 0..=i {
+                let jsub = j * (j + 1) / 2;
+                let mut sum = 0.0;
+                for k in 0..j {
+                    sum += res[isub + k] * res[jsub + k];
+                }
+                let dif = t.data[isub + j] - sum;
+                res[isub + j] = if i == j {
+                    dif.sqrt()
+                } else {
+                    dif / res[jsub + j]
+                };
+            }
+        }
+        TriangMat { kind: 0, data: res }
+    }
+
+    fn ref_forward_substitute(t: &TriangMat, b: &[f64]) -> Vec<f64> {
+        let n = t.dim();
+        let mut res = Vec::with_capacity(n);
+        res.push(b[0] / t.data[0]);
+        for (row, &b_component) in b.iter().enumerate().take(n).skip(1) {
+            let rowoffset = sumn(row);
+            let sumtodiag: f64 = res
+                .iter()
+                .enumerate()
+                .map(|(col, &rc)| t.data[rowoffset + col] * rc)
+                .sum();
+            res.push((b_component - sumtodiag) / t.data[rowoffset + row]);
+        }
+        res
+    }
+
+    fn ref_mult(a: &TriangMat, b: &TriangMat) -> Vec<Vec<f64>> {
+        (0..a.dim())
+            .map(|r| {
+                let sv = if a.kind > 2 {
+                    a.realcolumn(r)
+                } else {
+                    a.realrow(r)
+                };
+                (0..b.dim())
+                    .map(|c| {
+                        let ov = if b.kind > 2 {
+                            b.realrow(c)
+                        } else {
+                            b.realcolumn(c)
+                        };
+                        if a.kind > 2 {
+                            if b.kind > 2 {
+                                ov.dotp(&sv)
+                            } else if sv.len() > ov.len() {
+                                sv.dotp(&ov)
+                            } else {
+                                ov.dotp(&sv)
+                            }
+                        } else if b.kind > 2 {
+                            if sv.len() > ov.len() {
+                                ov.dotp(&sv)
+                            } else {
+                                sv.dotp(&ov)
+                            }
+                        } else {
+                            sv.dotp(&ov)
+                        }
+                    })
+                    .collect()
+            })
+            .collect()
+    }
+
+    #[test]
+    fn dot_f64_4way_exact_dyadic() {
+        for n in 0..=67 {
+            let a: Vec<f64> = (0..n).map(|i| ((i % 7) as f64 - 3.0) * 0.25).collect();
+            let b: Vec<f64> = (0..n).map(|i| ((i % 5) as f64 - 2.0) * 0.5).collect();
+            assert_eq!(dot_f64_4way(&a, &b).to_bits(), ref_dot(&a, &b).to_bits());
+        }
+    }
+
+    #[test]
+    fn triangmat_cholesky_fsub_mult_parity() {
+        // Dyadic SPD matrix where every intermediate product and sum is exact in binary64.
+        for &n in &[3usize, 4, 7, 13, 33] {
+            let sl = n * (n + 1) / 2;
+            let mut l0 = vec![0.0_f64; sl];
+            for i in 0..n {
+                let off = i * (i + 1) / 2;
+                for j in 0..i {
+                    l0[off + j] = (((i + j) % 3) as f64 - 1.0) * 0.25;
+                }
+                l0[off + i] = 4.0;
+            }
+            let mut a = vec![0.0_f64; sl];
+            for i in 0..n {
+                let ioff = i * (i + 1) / 2;
+                for j in 0..=i {
+                    let joff = j * (j + 1) / 2;
+                    let mut s = 0.0;
+                    for k in 0..=j {
+                        s += l0[ioff + k] * l0[joff + k];
+                    }
+                    a[ioff + j] = s;
+                }
+            }
+            let spd = TriangMat { kind: 2, data: a };
+            let got_l = spd.cholesky().unwrap();
+            let exp_l = ref_cholesky(&spd);
+            for (&g, &e) in got_l.data.iter().zip(exp_l.data.iter()) {
+                assert_eq!(g.to_bits(), e.to_bits(), "cholesky dyadic mismatch n={n}");
+            }
+
+            // Construct rhs = L * x_exact so forward_substitute solves back to exact dyadic x_exact.
+            let x_exact: Vec<f64> = (0..n).map(|i| ((i % 5) as f64 - 2.0) * 0.5).collect();
+            let rhs: Vec<f64> = (0..n)
+                .map(|r| {
+                    let off = r * (r + 1) / 2;
+                    (0..=r).map(|c| got_l.data[off + c] * x_exact[c]).sum()
+                })
+                .collect();
+            let got_x = got_l.forward_substitute(&rhs).unwrap();
+            let exp_x = ref_forward_substitute(&got_l, &rhs);
+            for (&g, &e) in got_x.iter().zip(exp_x.iter()) {
+                assert_eq!(g.to_bits(), e.to_bits(), "fsub dyadic mismatch n={n}");
+            }
+
+            // Check mult across all 5x5 kind combinations on dyadic inputs.
+            for k1 in 0..5 {
+                for k2 in 0..5 {
+                    let m1 = TriangMat {
+                        kind: k1,
+                        data: l0.clone(),
+                    };
+                    let m2 = TriangMat {
+                        kind: k2,
+                        data: l0.clone(),
+                    };
+                    let got = m1.mult(&m2);
+                    let exp = ref_mult(&m1, &m2);
+                    assert_eq!(got.len(), exp.len());
+                    for (gr, er) in got.iter().zip(exp.iter()) {
+                        for (&g, &e) in gr.iter().zip(er.iter()) {
+                            assert_eq!(
+                                g, e,
+                                "mult dyadic mismatch n={n} k1={k1} k2={k2}"
+                            );
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn triangmat_random_spd_accuracy() {
+        let n = 64;
+        let sl = n * (n + 1) / 2;
+        let mut state: u64 = 0x123456789abcdef0;
+        let mut next_f = || {
+            state ^= state >> 12;
+            state ^= state << 25;
+            state ^= state >> 27;
+            let v = state.wrapping_mul(0x2545F4914F6CDD1D);
+            ((v >> 11) as f64) * (1.0 / ((1u64 << 53) as f64)) - 0.5
+        };
+        let mut l0 = vec![0.0_f64; sl];
+        for i in 0..n {
+            let off = i * (i + 1) / 2;
+            for j in 0..i {
+                l0[off + j] = next_f() * 0.05;
+            }
+            l0[off + i] = 2.0 + next_f().abs();
+        }
+        let mut a = vec![0.0_f64; sl];
+        for i in 0..n {
+            let ioff = i * (i + 1) / 2;
+            for j in 0..=i {
+                let joff = j * (j + 1) / 2;
+                let mut s = 0.0;
+                for k in 0..=j {
+                    s += l0[ioff + k] * l0[joff + k];
+                }
+                a[ioff + j] = s;
+            }
+        }
+        let spd = TriangMat { kind: 2, data: a };
+        let got_l = spd.cholesky().unwrap();
+        let exp_l = ref_cholesky(&spd);
+        let max_err_l = got_l
+            .data
+            .iter()
+            .zip(exp_l.data.iter())
+            .map(|(g, e)| (g - e).abs())
+            .fold(0.0_f64, f64::max);
+        assert!(max_err_l <= 1e-14, "cholesky max_err_l={max_err_l}");
+
+        let rhs: Vec<f64> = (0..n).map(|_| next_f()).collect();
+        let got_x = got_l.forward_substitute(&rhs).unwrap();
+        let exp_x = ref_forward_substitute(&got_l, &rhs);
+        let max_err_x = got_x
+            .iter()
+            .zip(exp_x.iter())
+            .map(|(g, e)| (g - e).abs())
+            .fold(0.0_f64, f64::max);
+        assert!(max_err_x <= 1e-14, "fsub max_err_x={max_err_x}");
+
+        let got_m = got_l.mult(&got_l.clone_transpose());
+        let exp_m = ref_mult(&got_l, &got_l.clone_transpose());
+        let mut max_err_m = 0.0_f64;
+        for (gr, er) in got_m.iter().zip(exp_m.iter()) {
+            for (g, e) in gr.iter().zip(er.iter()) {
+                max_err_m = max_err_m.max((g - e).abs());
+            }
+        }
+        assert!(max_err_m <= 1e-13, "mult max_err_m={max_err_m}");
     }
 }
